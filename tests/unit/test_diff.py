@@ -3,11 +3,14 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from tracenest.config import TraceNestConfig
 from tracenest.core.diff import (
     analyze_repository_changes,
     is_path_safe,
 )
+from tracenest.exceptions import SnapshotNotFoundError
 from tracenest.models import ChangeType
 
 
@@ -134,3 +137,98 @@ def test_path_safety_traversal(tmp_path: Path):
 
     assert is_path_safe(repo, inside) is True
     assert is_path_safe(repo, outside) is False
+
+
+def test_diff_committed_changes_clean_working_tree(
+    temp_git_repo: Path, sample_config: TraceNestConfig
+):
+    init_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=str(temp_git_repo), text=True
+    ).strip()
+
+    (temp_git_repo / "new_feature.py").write_text("def run():\n    return 42\n", encoding="utf-8")
+    readme = temp_git_repo / "README.md"
+    readme.write_text("# Updated Title\nCommitted change.\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(temp_git_repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "feature commit"],
+        cwd=str(temp_git_repo),
+        check=True,
+        capture_output=True,
+    )
+
+    # Working tree is clean: uncommitted changes are empty
+    changes_uncommitted = analyze_repository_changes(temp_git_repo, sample_config)
+    assert len(changes_uncommitted) == 0
+
+    # With baseline_commit=init_sha, both committed changes are detected
+    changes_committed = analyze_repository_changes(
+        temp_git_repo, sample_config, baseline_commit=init_sha
+    )
+    paths = {c.path: c for c in changes_committed}
+    assert "new_feature.py" in paths
+    assert paths["new_feature.py"].change_type == ChangeType.ADDED
+    assert paths["new_feature.py"].additions == 2
+    assert "README.md" in paths
+    assert paths["README.md"].change_type == ChangeType.MODIFIED
+
+
+def test_diff_committed_changes_with_untracked_files(
+    temp_git_repo: Path, sample_config: TraceNestConfig
+):
+    init_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=str(temp_git_repo), text=True
+    ).strip()
+
+    (temp_git_repo / "committed.txt").write_text("committed content\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(temp_git_repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add committed"],
+        cwd=str(temp_git_repo),
+        check=True,
+        capture_output=True,
+    )
+
+    (temp_git_repo / "untracked.txt").write_text("untracked content\n", encoding="utf-8")
+
+    changes = analyze_repository_changes(temp_git_repo, sample_config, baseline_commit=init_sha)
+    paths = {c.path: c for c in changes}
+    assert "committed.txt" in paths
+    assert paths["committed.txt"].change_type == ChangeType.ADDED
+    assert "untracked.txt" in paths
+    assert paths["untracked.txt"].change_type == ChangeType.UNTRACKED
+
+
+def test_diff_committed_rename(temp_git_repo: Path, sample_config: TraceNestConfig):
+    init_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=str(temp_git_repo), text=True
+    ).strip()
+
+    subprocess.run(
+        ["git", "mv", "README.md", "README_NEW.md"],
+        cwd=str(temp_git_repo),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "rename readme"],
+        cwd=str(temp_git_repo),
+        check=True,
+        capture_output=True,
+    )
+
+    changes = analyze_repository_changes(temp_git_repo, sample_config, baseline_commit=init_sha)
+    assert len(changes) == 1
+    assert changes[0].path == "README_NEW.md"
+    assert changes[0].old_path == "README.md"
+    assert changes[0].change_type == ChangeType.RENAMED
+
+
+def test_diff_invalid_baseline_raises_snapshot_not_found(
+    temp_git_repo: Path, sample_config: TraceNestConfig
+):
+    with pytest.raises(SnapshotNotFoundError) as exc_info:
+        analyze_repository_changes(
+            temp_git_repo, sample_config, baseline_commit="nonexistent_commit_sha_12345"
+        )
+    assert "could not be resolved" in str(exc_info.value)

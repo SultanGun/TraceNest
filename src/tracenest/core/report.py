@@ -1,14 +1,16 @@
-"""Markdown and JSON report generators for review sessions."""
+"""Markdown, JSON, and SARIF 2.1.0 report generators for review sessions."""
 
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from tracenest.models import FindingSeverity, SessionMetadata
-from tracenest.scanners.secrets import redact_text
+from tracenest.scanners.secrets import redact_line, redact_text
 
 REPORT_SCHEMA_VERSION = "tracenest-report-v1"
+SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
+SARIF_VERSION = "2.1.0"
 
 
 def generate_markdown_report(session: SessionMetadata) -> str:
@@ -180,6 +182,191 @@ def generate_json_report(session: SessionMetadata) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False)
 
 
+def _map_severity_to_sarif_level(severity: FindingSeverity) -> str:
+    """Map TraceNest finding severity to SARIF 2.1.0 result level."""
+    mapping = {
+        FindingSeverity.CRITICAL: "error",
+        FindingSeverity.HIGH: "error",
+        FindingSeverity.MEDIUM: "warning",
+        FindingSeverity.LOW: "note",
+        FindingSeverity.INFO: "note",
+    }
+    return mapping.get(severity, "warning")
+
+
+def _get_rule_tags(rule_id: str) -> List[str]:
+    """Derive relevant SARIF taxonomy tags based on TraceNest rule prefix."""
+    tags = ["security", "ai-review"]
+    prefix = rule_id.split("-")[0].upper()
+    if prefix == "SEC":
+        tags.extend(["secrets", "credential-exposure"])
+    elif prefix == "CFG":
+        tags.extend(["configuration", "sensitive-files"])
+    elif prefix == "SCP":
+        tags.extend(["scope", "integrity"])
+    elif prefix == "DEP":
+        tags.extend(["dependencies", "supply-chain"])
+    elif prefix == "PAT":
+        tags.extend(["code-quality", "insecure-pattern"])
+    return tags
+
+
+def _build_sarif_location(
+    file_path: Optional[str],
+    line_number: Optional[int],
+    evidence: Optional[str],
+    repo_root: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Construct SARIF location object with normalized URI and region."""
+    if not file_path or not file_path.strip() or file_path.strip() == ".":
+        return []
+
+    norm_path = file_path.replace("\\", "/").strip()
+    if norm_path.startswith("./"):
+        norm_path = norm_path[2:]
+
+    if repo_root:
+        norm_root = repo_root.replace("\\", "/").rstrip("/")
+        if norm_path.startswith(norm_root + "/"):
+            norm_path = norm_path[len(norm_root) + 1 :]
+
+    artifact_loc: Dict[str, Any] = {
+        "uri": norm_path,
+        "uriBaseId": "%SRCROOT%",
+    }
+
+    physical_loc: Dict[str, Any] = {
+        "artifactLocation": artifact_loc,
+    }
+
+    if line_number is not None and line_number >= 1:
+        region: Dict[str, Any] = {
+            "startLine": line_number,
+            "startColumn": 1,
+        }
+        if evidence and evidence.strip():
+            region["snippet"] = {
+                "text": redact_line(evidence.strip()),
+            }
+        physical_loc["region"] = region
+
+    return [{"physicalLocation": physical_loc}]
+
+
+def generate_sarif_report(session: SessionMetadata) -> str:
+    """Format session review findings into a standards-compliant SARIF 2.1.0 document."""
+    from tracenest import __product_name__, __version__
+
+    # 1. Build rule descriptors and rule index lookup
+    rules_map: Dict[str, Dict[str, Any]] = {}
+    rule_indices: Dict[str, int] = {}
+
+    for f in session.findings:
+        if f.rule_id not in rules_map:
+            rule_indices[f.rule_id] = len(rules_map)
+            rule_name = f.rule_id.replace("-", "_")
+            level = _map_severity_to_sarif_level(f.severity)
+            rec = (
+                f.recommendation or "Review and remediate according to project security guidelines."
+            )
+            rules_map[f.rule_id] = {
+                "id": f.rule_id,
+                "name": rule_name,
+                "shortDescription": {"text": redact_text(f.title)},
+                "fullDescription": {"text": redact_text(f.explanation)},
+                "defaultConfiguration": {"level": level},
+                "helpUri": "https://github.com/SultanGun/TraceNest/tree/main/docs",
+                "help": {
+                    "text": rec,
+                    "markdown": f"**Recommendation:** {rec}",
+                },
+                "properties": {
+                    "tags": _get_rule_tags(f.rule_id),
+                    "precision": "high",
+                },
+            }
+
+    rules_list = list(rules_map.values())
+
+    # 2. Build results
+    results: List[Dict[str, Any]] = []
+    for f in session.findings:
+        res: Dict[str, Any] = {
+            "ruleId": f.rule_id,
+            "ruleIndex": rule_indices[f.rule_id],
+            "level": _map_severity_to_sarif_level(f.severity),
+            "message": {"text": redact_text(f.explanation)},
+            "locations": _build_sarif_location(
+                f.file_path, f.line_number, f.evidence, session.repo_root
+            ),
+            "properties": {
+                "findingId": f.finding_id,
+                "tracenestSeverity": f.severity.value,
+                "confidence": f.confidence,
+            },
+        }
+        if f.recommendation:
+            res["properties"]["recommendation"] = f.recommendation
+        results.append(res)
+
+    # 3. Build artifacts array
+    artifacts: List[Dict[str, Any]] = []
+    seen_artifacts = set()
+    for c in session.file_changes:
+        c_path = c.path.replace("\\", "/").strip()
+        if c_path.startswith("./"):
+            c_path = c_path[2:]
+        if c_path and c_path not in seen_artifacts:
+            seen_artifacts.add(c_path)
+            artifacts.append(
+                {
+                    "location": {
+                        "uri": c_path,
+                        "uriBaseId": "%SRCROOT%",
+                    }
+                }
+            )
+
+    # 4. Invocations
+    invocations = [
+        {
+            "executionSuccessful": True,
+            "endTimeUtc": session.created_at,
+            "properties": {
+                "sessionId": session.session_id,
+                "repoId": session.repo_id,
+                "baselineRef": session.baseline_ref,
+                "comparisonMethod": session.comparison_method,
+                "status": session.status,
+            },
+        }
+    ]
+
+    # 5. Assemble top-level SARIF document
+    sarif_doc: Dict[str, Any] = {
+        "$schema": SARIF_SCHEMA_URI,
+        "version": SARIF_VERSION,
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": __product_name__,
+                        "version": __version__,
+                        "semanticVersion": __version__,
+                        "informationUri": "https://github.com/SultanGun/TraceNest",
+                        "rules": rules_list,
+                    }
+                },
+                "invocations": invocations,
+                "artifacts": artifacts,
+                "results": results,
+            }
+        ],
+    }
+
+    return json.dumps(sarif_doc, indent=2, ensure_ascii=False)
+
+
 def save_reports(
     session: SessionMetadata,
     output_dir: Path,
@@ -201,6 +388,12 @@ def save_reports(
         json_file = output_dir / f"report_{session.session_id}.json"
         json_file.write_text(json_content, encoding="utf-8")
         paths["json"] = str(json_file)
+
+    if "sarif" in target_formats:
+        sarif_content = generate_sarif_report(session)
+        sarif_file = output_dir / f"report_{session.session_id}.sarif"
+        sarif_file.write_text(sarif_content, encoding="utf-8")
+        paths["sarif"] = str(sarif_file)
 
     session.report_paths.update(paths)
     return paths
