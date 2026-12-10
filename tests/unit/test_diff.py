@@ -8,6 +8,7 @@ import pytest
 from tracenest.config import TraceNestConfig
 from tracenest.core.diff import (
     analyze_repository_changes,
+    filter_path_allowed,
     is_path_safe,
 )
 from tracenest.exceptions import SnapshotNotFoundError
@@ -232,3 +233,44 @@ def test_diff_invalid_baseline_raises_snapshot_not_found(
             temp_git_repo, sample_config, baseline_commit="nonexistent_commit_sha_12345"
         )
     assert "could not be resolved" in str(exc_info.value)
+
+
+def test_filter_path_allowed_dotgit_vs_github_and_gitignore(sample_config: TraceNestConfig):
+    excludes = sample_config.scope.exclude_paths
+
+    # Actual Git internal metadata must remain excluded
+    assert filter_path_allowed(".git/config", [], excludes) is False
+    assert filter_path_allowed(".git/HEAD", [], excludes) is False
+    assert filter_path_allowed("nested/.git/hooks/pre-commit", [], excludes) is False
+    assert filter_path_allowed(".git\\config", [], excludes) is False
+
+    # Paths sharing a ".git" prefix must NOT be excluded
+    assert filter_path_allowed(".github/workflows/tracenest-audit.yml", [], excludes) is True
+    assert filter_path_allowed(".github\\workflows\\tracenest-audit.yml", [], excludes) is True
+    assert filter_path_allowed("./.github/workflows/tracenest-audit.yml", [], excludes) is True
+    assert filter_path_allowed(".gitignore", [], excludes) is True
+
+    # Normal source files and prefix-similar names must remain allowed
+    assert filter_path_allowed("src/tracenest/cli.py", [], excludes) is True
+    assert filter_path_allowed("src/build_utils.py", [], excludes) is True
+    assert filter_path_allowed("build/artifact.whl", [], excludes) is False
+    assert filter_path_allowed("tracenest.egg-info/PKG-INFO", [], excludes) is False
+
+
+def test_filter_path_allowed_include_paths_boundary():
+    assert filter_path_allowed("src/app.py", ["src"], []) is True
+    assert filter_path_allowed("src_backup/app.py", ["src"], []) is False
+    assert filter_path_allowed("docs/github-action.md", ["docs/github-action.md"], []) is True
+
+
+def test_github_workflow_included_in_repository_changes(
+    temp_git_repo: Path, sample_config: TraceNestConfig
+):
+    wf_dir = temp_git_repo / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    wf_file = wf_dir / "tracenest-audit.yml"
+    wf_file.write_text("name: TraceNest\n", encoding="utf-8")
+
+    changes = analyze_repository_changes(temp_git_repo, sample_config)
+    paths = [c.path for c in changes]
+    assert ".github/workflows/tracenest-audit.yml" in paths

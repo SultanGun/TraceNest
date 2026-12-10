@@ -1,7 +1,8 @@
 """Deterministic diff engine for repository changes and file inspection."""
 
+import fnmatch
 import mimetypes
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional, Set, Tuple
 
 from tracenest.config import TraceNestConfig
@@ -109,32 +110,48 @@ def count_diff_lines(diff_text: str) -> Tuple[int, int]:
     return additions, deletions
 
 
+def _normalize_rel_path(rel_path: str) -> str:
+    """Normalize a repository-relative path using POSIX forward slashes without stripping dotfile dots."""
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.strip("/")
+
+
+def _matches_path_pattern(norm_rel: str, parts: Tuple[str, ...], raw_pattern: str) -> bool:
+    """Match an include or exclude rule against exact path segments, subpaths, or glob patterns."""
+    clean = _normalize_rel_path(raw_pattern)
+    if not clean:
+        return False
+
+    if any(ch in clean for ch in ("*", "?", "[")):
+        return fnmatch.fnmatch(norm_rel, clean) or any(
+            fnmatch.fnmatch(part, clean) for part in parts
+        )
+
+    if "/" in clean:
+        return norm_rel == clean or norm_rel.startswith(clean + "/")
+
+    return clean in parts
+
+
 def filter_path_allowed(
     rel_path: str,
     include_paths: List[str],
     exclude_paths: List[str],
 ) -> bool:
     """Check whether a path matches configured inclusion and exclusion rules."""
-    path_obj = Path(rel_path)
-    parts = set(path_obj.parts)
+    norm_rel = _normalize_rel_path(rel_path)
+    if not norm_rel:
+        return False
+    parts = PurePosixPath(norm_rel).parts
 
     for exc in exclude_paths:
-        clean_exc = exc.strip("/")
-        if clean_exc in parts:
-            return False
-        if any(part.startswith(clean_exc) for part in parts):
-            return False
-        if clean_exc.startswith("*") and rel_path.endswith(clean_exc[1:]):
+        if _matches_path_pattern(norm_rel, parts, exc):
             return False
 
     if include_paths:
-        matched = False
-        for inc in include_paths:
-            clean_inc = inc.strip("/")
-            if clean_inc in parts or rel_path.startswith(clean_inc):
-                matched = True
-                break
-        if not matched:
+        if not any(_matches_path_pattern(norm_rel, parts, inc) for inc in include_paths):
             return False
 
     return True
