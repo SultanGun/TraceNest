@@ -1,0 +1,84 @@
+name: "TraceNest AI Code Audit"
+description: "Audit AI-generated code changes and security risks in GitHub Pull Requests."
+author: "TraceNest Maintainers"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  baseline:
+    description: "Baseline Git commit, ref, or branch to compare against (defaults to PR base SHA or origin/main)."
+    required: false
+    default: ""
+  fail-on-severity:
+    description: "Minimum finding severity to fail the workflow: CRITICAL, HIGH, MEDIUM, LOW, INFO, or NONE."
+    required: false
+    default: "CRITICAL"
+  sarif-file:
+    description: "Path where the SARIF 2.1.0 report will be saved."
+    required: false
+    default: "tracenest-report.sarif"
+  path:
+    description: "Path to repository root."
+    required: false
+    default: "."
+  comment-summary:
+    description: "Post a review summary comment on the Pull Request (requires pull-requests: write permission)."
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token for posting PR comments. Required only when comment-summary is 'true'."
+    required: false
+    default: ""
+  install-tracenest:
+    description: "Automatically install TraceNest in the runner environment."
+    required: false
+    default: "true"
+
+outputs:
+  findings-count:
+    description: "Total number of findings detected."
+    value: ${{ steps.run-audit.outputs.findings-count }}
+  critical-count:
+    description: "Number of CRITICAL severity findings."
+    value: ${{ steps.run-audit.outputs.critical-count }}
+  high-count:
+    description: "Number of HIGH severity findings."
+    value: ${{ steps.run-audit.outputs.high-count }}
+  sarif-file:
+    description: "Path to the generated SARIF report file."
+    value: ${{ steps.run-audit.outputs.sarif-file }}
+  review-status:
+    description: "Review outcome: 'passed' or 'failed'."
+    value: ${{ steps.run-audit.outputs.review-status }}
+  session-id:
+    description: "TraceNest review session ID."
+    value: ${{ steps.run-audit.outputs.session-id }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install TraceNest
+      if: inputs.install-tracenest == 'true'
+      shell: bash
+      env:
+        GITHUB_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        if ! python -c "import tracenest" &> /dev/null; then
+          echo "Installing TraceNest..."
+          python -m pip install -q --upgrade pip
+          python -m pip install -q "$GITHUB_ACTION_PATH"
+        fi
+
+    - name: Run TraceNest Audit
+      id: run-audit
+      shell: bash
+      env:
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_FAIL_ON_SEVERITY: ${{ inputs.fail-on-severity }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_COMMENT_SUMMARY: ${{ inputs.comment-summary }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        GITHUB_ACTION_PATH: ${{ github.action_path }}
+      run: python "$GITHUB_ACTION_PATH/scripts/action_runner.py"

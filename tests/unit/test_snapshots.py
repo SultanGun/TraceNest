@@ -11,6 +11,8 @@ from tracenest.core.snapshots import (
     get_git_branch,
     get_git_head,
     get_git_root,
+    is_git_shallow,
+    resolve_git_ref,
 )
 from tracenest.exceptions import GitRepositoryError
 
@@ -74,3 +76,18 @@ def test_repo_with_no_commits(tmp_path: Path):
     snap = create_snapshot(empty_repo)
     assert snap.git_commit is None
     assert snap.file_count == 0
+
+
+def test_resolve_git_ref(temp_git_repo: Path):
+    branch = get_git_branch(temp_git_repo)
+    assert branch is not None
+    resolved = resolve_git_ref(branch, temp_git_repo)
+    assert resolved is not None
+    assert len(resolved) == 40
+    assert resolve_git_ref("HEAD", temp_git_repo) == resolved
+    assert resolve_git_ref("nonexistent_ref_xyz", temp_git_repo) is None
+    assert resolve_git_ref("", temp_git_repo) is None
+
+
+def test_is_git_shallow(temp_git_repo: Path):
+    assert is_git_shallow(temp_git_repo) is False

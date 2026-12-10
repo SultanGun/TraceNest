@@ -1,12 +1,13 @@
 """Deterministic diff engine for repository changes and file inspection."""
 
+import fnmatch
 import mimetypes
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional, Set, Tuple
 
 from tracenest.config import TraceNestConfig
-from tracenest.core.snapshots import get_git_head, run_git_command
-from tracenest.exceptions import FileScopeError
+from tracenest.core.snapshots import run_git_command
+from tracenest.exceptions import FileScopeError, SnapshotNotFoundError
 from tracenest.models import ChangeType, FileChange
 
 KNOWN_BINARY_EXTS = {
@@ -109,32 +110,48 @@ def count_diff_lines(diff_text: str) -> Tuple[int, int]:
     return additions, deletions
 
 
+def _normalize_rel_path(rel_path: str) -> str:
+    """Normalize a repository-relative path using POSIX forward slashes without stripping dotfile dots."""
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.strip("/")
+
+
+def _matches_path_pattern(norm_rel: str, parts: Tuple[str, ...], raw_pattern: str) -> bool:
+    """Match an include or exclude rule against exact path segments, subpaths, or glob patterns."""
+    clean = _normalize_rel_path(raw_pattern)
+    if not clean:
+        return False
+
+    if any(ch in clean for ch in ("*", "?", "[")):
+        return fnmatch.fnmatch(norm_rel, clean) or any(
+            fnmatch.fnmatch(part, clean) for part in parts
+        )
+
+    if "/" in clean:
+        return norm_rel == clean or norm_rel.startswith(clean + "/")
+
+    return clean in parts
+
+
 def filter_path_allowed(
     rel_path: str,
     include_paths: List[str],
     exclude_paths: List[str],
 ) -> bool:
     """Check whether a path matches configured inclusion and exclusion rules."""
-    path_obj = Path(rel_path)
-    parts = set(path_obj.parts)
+    norm_rel = _normalize_rel_path(rel_path)
+    if not norm_rel:
+        return False
+    parts = PurePosixPath(norm_rel).parts
 
     for exc in exclude_paths:
-        clean_exc = exc.strip("/")
-        if clean_exc in parts:
-            return False
-        if any(part.startswith(clean_exc) for part in parts):
-            return False
-        if clean_exc.startswith("*") and rel_path.endswith(clean_exc[1:]):
+        if _matches_path_pattern(norm_rel, parts, exc):
             return False
 
     if include_paths:
-        matched = False
-        for inc in include_paths:
-            clean_inc = inc.strip("/")
-            if clean_inc in parts or rel_path.startswith(clean_inc):
-                matched = True
-                break
-        if not matched:
+        if not any(_matches_path_pattern(norm_rel, parts, inc) for inc in include_paths):
             return False
 
     return True
@@ -217,104 +234,196 @@ def analyze_repository_changes(
     config: TraceNestConfig,
     baseline_commit: Optional[str] = None,
 ) -> List[FileChange]:
-    """Deterministically analyze all working tree changes in the repository."""
-    head_commit = baseline_commit or get_git_head(repo_root)
+    """Deterministically analyze repository changes against baseline or working tree."""
     changes: List[FileChange] = []
     seen_paths: Set[str] = set()
 
-    # Use null-delimited porcelain status to handle spaces, unicode, renames reliably
+    if baseline_commit:
+        if baseline_commit.strip().startswith("-"):
+            raise SnapshotNotFoundError(
+                f"Invalid baseline commit reference '{baseline_commit}': reference cannot start with a dash."
+            )
+        # Compare repository changes between baseline_commit and working tree/index
+        code, stdout, stderr = run_git_command(
+            ["diff", "--name-status", "-z", baseline_commit],
+            cwd=repo_root,
+        )
+        if code != 0:
+            raise SnapshotNotFoundError(
+                f"Baseline commit or reference '{baseline_commit}' could not be resolved in Git history. "
+                f"Stderr: {stderr.strip()}"
+            )
+
+        raw_tokens = stdout.split("\0")
+        idx = 0
+        while idx < len(raw_tokens):
+            status_token = raw_tokens[idx]
+            if not status_token:
+                idx += 1
+                continue
+
+            status_code = status_token[0]
+            old_path: Optional[str] = None
+
+            if status_code in {"R", "C"}:
+                # Format: <status>\0<old_path>\0<new_path>
+                idx += 1
+                if idx < len(raw_tokens):
+                    old_path = raw_tokens[idx]
+                idx += 1
+                if idx < len(raw_tokens):
+                    path_part = raw_tokens[idx]
+                else:
+                    break
+            else:
+                idx += 1
+                if idx < len(raw_tokens):
+                    path_part = raw_tokens[idx]
+                else:
+                    break
+
+            idx += 1
+
+            rel_path = path_part.replace("\\", "/")
+            if not filter_path_allowed(
+                rel_path, config.scope.include_paths, config.scope.exclude_paths
+            ):
+                continue
+
+            seen_paths.add(rel_path)
+
+            if status_code == "D":
+                change_type = ChangeType.DELETED
+            elif status_code == "A":
+                change_type = ChangeType.ADDED
+            elif status_code == "R":
+                change_type = ChangeType.RENAMED
+            else:
+                change_type = ChangeType.MODIFIED
+
+            try:
+                diff_text, adds, dels, is_bin, size = get_file_diff(
+                    repo_root=repo_root,
+                    rel_path=rel_path,
+                    change_type=change_type,
+                    baseline_commit=baseline_commit,
+                    max_size_bytes=config.scope.max_file_size_kb * 1024,
+                )
+                changes.append(
+                    FileChange(
+                        path=rel_path,
+                        old_path=old_path.replace("\\", "/") if old_path else None,
+                        change_type=change_type,
+                        additions=adds,
+                        deletions=dels,
+                        is_binary=is_bin,
+                        size_bytes=size,
+                        diff_text=diff_text,
+                    )
+                )
+            except FileScopeError as fse:
+                changes.append(
+                    FileChange(
+                        path=rel_path,
+                        old_path=old_path.replace("\\", "/") if old_path else None,
+                        change_type=change_type,
+                        additions=0,
+                        deletions=0,
+                        is_binary=False,
+                        size_bytes=0,
+                        diff_text=f"[SECURITY ALERT: {fse}]",
+                    )
+                )
+            except Exception:
+                continue
+
+    # Query git status for uncommitted and untracked working tree changes
     code, stdout, stderr = run_git_command(
         ["status", "--porcelain=v1", "-z", "-uall"],
         cwd=repo_root,
     )
+    if code == 0:
+        raw_tokens = stdout.split("\0")
+        idx = 0
+        while idx < len(raw_tokens):
+            token = raw_tokens[idx]
+            if not token or len(token) < 3:
+                idx += 1
+                continue
 
-    if code != 0:
-        # Fallback to empty if status fails
-        return changes
+            status_code = token[:2]
+            path_part = token[3:]
+            old_path = None
 
-    # Parse null-delimited tokens
-    raw_tokens = stdout.split("\0")
-    idx = 0
-    while idx < len(raw_tokens):
-        token = raw_tokens[idx]
-        if not token:
+            if "R" in status_code or "C" in status_code:
+                current_path = path_part
+                idx += 1
+                if idx < len(raw_tokens):
+                    old_path = raw_tokens[idx]
+                path_part = current_path
+
             idx += 1
-            continue
 
-        if len(token) < 3:
-            idx += 1
-            continue
+            rel_path = path_part.replace("\\", "/")
+            if rel_path in seen_paths:
+                continue
 
-        status_code = token[:2]
-        path_part = token[3:]
-        old_path: Optional[str] = None
+            if not filter_path_allowed(
+                rel_path, config.scope.include_paths, config.scope.exclude_paths
+            ):
+                continue
 
-        if "R" in status_code or "C" in status_code:
-            # In -z mode, for renames/copies, the first token is the new path, next token is original path
-            current_path = path_part
-            idx += 1
-            if idx < len(raw_tokens):
-                old_path = raw_tokens[idx]
-            path_part = current_path
+            # If baseline_commit was set, untracked files (??) are captured here since git diff misses them
+            if baseline_commit and status_code != "??":
+                continue
 
-        idx += 1
+            seen_paths.add(rel_path)
 
-        rel_path = path_part.replace("\\", "/")
-        if not filter_path_allowed(
-            rel_path, config.scope.include_paths, config.scope.exclude_paths
-        ):
-            continue
+            if status_code == "??":
+                change_type = ChangeType.UNTRACKED
+            elif "D" in status_code:
+                change_type = ChangeType.DELETED
+            elif "R" in status_code:
+                change_type = ChangeType.RENAMED
+            elif "A" in status_code:
+                change_type = ChangeType.ADDED
+            else:
+                change_type = ChangeType.MODIFIED
 
-        seen_paths.add(rel_path)
-
-        # Determine ChangeType
-        if status_code == "??":
-            change_type = ChangeType.UNTRACKED
-        elif "D" in status_code:
-            change_type = ChangeType.DELETED
-        elif "R" in status_code:
-            change_type = ChangeType.RENAMED
-        elif "A" in status_code:
-            change_type = ChangeType.ADDED
-        elif "M" in status_code:
-            change_type = ChangeType.MODIFIED
-        else:
-            change_type = ChangeType.MODIFIED
-
-        try:
-            diff_text, adds, dels, is_bin, size = get_file_diff(
-                repo_root=repo_root,
-                rel_path=rel_path,
-                change_type=change_type,
-                baseline_commit=head_commit,
-                max_size_bytes=config.scope.max_file_size_kb * 1024,
-            )
-            changes.append(
-                FileChange(
-                    path=rel_path,
-                    old_path=old_path.replace("\\", "/") if old_path else None,
+            try:
+                diff_text, adds, dels, is_bin, size = get_file_diff(
+                    repo_root=repo_root,
+                    rel_path=rel_path,
                     change_type=change_type,
-                    additions=adds,
-                    deletions=dels,
-                    is_binary=is_bin,
-                    size_bytes=size,
-                    diff_text=diff_text,
+                    baseline_commit=baseline_commit,
+                    max_size_bytes=config.scope.max_file_size_kb * 1024,
                 )
-            )
-        except FileScopeError as fse:
-            changes.append(
-                FileChange(
-                    path=rel_path,
-                    old_path=old_path.replace("\\", "/") if old_path else None,
-                    change_type=change_type,
-                    additions=0,
-                    deletions=0,
-                    is_binary=False,
-                    size_bytes=0,
-                    diff_text=f"[SECURITY ALERT: {fse}]",
+                changes.append(
+                    FileChange(
+                        path=rel_path,
+                        old_path=old_path.replace("\\", "/") if old_path else None,
+                        change_type=change_type,
+                        additions=adds,
+                        deletions=dels,
+                        is_binary=is_bin,
+                        size_bytes=size,
+                        diff_text=diff_text,
+                    )
                 )
-            )
-        except Exception:
-            continue
+            except FileScopeError as fse:
+                changes.append(
+                    FileChange(
+                        path=rel_path,
+                        old_path=old_path.replace("\\", "/") if old_path else None,
+                        change_type=change_type,
+                        additions=0,
+                        deletions=0,
+                        is_binary=False,
+                        size_bytes=0,
+                        diff_text=f"[SECURITY ALERT: {fse}]",
+                    )
+                )
+            except Exception:
+                continue
 
     return sorted(changes, key=lambda c: c.path)

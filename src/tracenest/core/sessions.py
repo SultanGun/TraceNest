@@ -7,7 +7,8 @@ from typing import Dict, List, Optional
 
 from tracenest.config import TraceNestConfig
 from tracenest.core.diff import analyze_repository_changes
-from tracenest.core.snapshots import get_git_head, get_repo_identifier
+from tracenest.core.snapshots import get_git_head, get_repo_identifier, resolve_git_ref
+from tracenest.exceptions import SnapshotNotFoundError
 from tracenest.models import (
     ComparisonResult,
     SessionMetadata,
@@ -28,15 +29,53 @@ def create_review_session(
     ai_summary: Optional[str] = None,
     test_status: Optional[str] = None,
 ) -> SessionMetadata:
-    """Analyze current working tree against baseline and persist a new review session."""
-    effective_baseline = baseline_ref or get_git_head(repo_root) or "INITIAL_TREE"
+    """Analyze current working tree or branch changes against baseline and persist a new review session."""
+    effective_baseline: Optional[str] = None
+    baseline_for_diff: Optional[str] = None
+
+    if baseline_ref:
+        # Check if baseline_ref is a snapshot ID in the database
+        snapshot = None
+        try:
+            snapshot = db.get_snapshot(baseline_ref)
+        except SnapshotNotFoundError:
+            snapshot = None
+
+        if snapshot:
+            if snapshot.git_commit:
+                resolved = resolve_git_ref(snapshot.git_commit, repo_root)
+                if not resolved:
+                    raise SnapshotNotFoundError(
+                        f"Baseline snapshot '{baseline_ref}' references commit '{snapshot.git_commit}' "
+                        "which is not available in local Git history. In CI, ensure full history is fetched."
+                    )
+                effective_baseline = resolved
+                baseline_for_diff = resolved
+            else:
+                effective_baseline = snapshot.snapshot_id
+                baseline_for_diff = None
+        else:
+            # Check if baseline_ref is a valid Git commit or reference
+            resolved = resolve_git_ref(baseline_ref, repo_root)
+            if not resolved:
+                raise SnapshotNotFoundError(
+                    f"Baseline reference '{baseline_ref}' could not be resolved as a recorded snapshot or valid Git revision. "
+                    "In CI environments (e.g. GitHub Actions), ensure commit history is fetched "
+                    "(e.g. 'actions/checkout' with 'fetch-depth: 0' or 'git fetch origin <ref>')."
+                )
+            effective_baseline = resolved
+            baseline_for_diff = resolved
+    else:
+        effective_baseline = get_git_head(repo_root) or "INITIAL_TREE"
+        baseline_for_diff = None
+
     repo_id = get_repo_identifier(repo_root)
 
-    # 1. Analyze working tree changes
+    # 1. Analyze repository changes
     changes = analyze_repository_changes(
         repo_root=repo_root,
         config=config,
-        baseline_commit=effective_baseline if effective_baseline != "INITIAL_TREE" else None,
+        baseline_commit=baseline_for_diff,
     )
 
     # 2. Run deterministic scanners

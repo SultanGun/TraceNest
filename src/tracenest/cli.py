@@ -29,7 +29,12 @@ from tracenest.config import (
     load_config,
 )
 from tracenest.core.diff import analyze_repository_changes
-from tracenest.core.report import generate_json_report, generate_markdown_report, save_reports
+from tracenest.core.report import (
+    generate_json_report,
+    generate_markdown_report,
+    generate_sarif_report,
+    save_reports,
+)
 from tracenest.core.sessions import compare_sessions, create_review_session
 from tracenest.core.snapshots import (
     create_snapshot,
@@ -38,9 +43,11 @@ from tracenest.core.snapshots import (
     get_git_root,
 )
 from tracenest.exceptions import (
+    GitError,
     GitRepositoryError,
     ProviderError,
     SessionNotFoundError,
+    SnapshotNotFoundError,
 )
 from tracenest.models import FindingSeverity
 from tracenest.providers import get_ai_provider
@@ -271,6 +278,11 @@ def review(
         "-b",
         help="Baseline Git commit, ref, or snapshot ID.",
     ),
+    fail_on: Optional[str] = typer.Option(
+        None,
+        "--fail-on",
+        help="Fail with exit code 1 if findings meet or exceed severity threshold (CRITICAL, HIGH, MEDIUM, LOW, INFO, NONE).",
+    ),
     ai: bool = typer.Option(
         False,
         "--ai",
@@ -335,14 +347,21 @@ def review(
             resolved_baseline = recent_snapshots[0].git_commit or recent_snapshots[0].snapshot_id
 
     # 1. Analyze changes & scanners
-    session = create_review_session(
-        repo_root=repo_root,
-        config=config,
-        db=db,
-        baseline_ref=resolved_baseline,
-        labels=[label] if label else [],
-        notes=note or "",
-    )
+    try:
+        session = create_review_session(
+            repo_root=repo_root,
+            config=config,
+            db=db,
+            baseline_ref=resolved_baseline,
+            labels=[label] if label else [],
+            notes=note or "",
+        )
+    except SnapshotNotFoundError as e:
+        err_console.print(f"[bold red]Baseline Error:[/bold red] {e}")
+        raise typer.Exit(code=1)
+    except GitError as e:
+        err_console.print(f"[bold red]Git Error:[/bold red] {e}")
+        raise typer.Exit(code=1)
 
     # 2. Optional AI enrichment
     if ai:
@@ -446,6 +465,34 @@ def review(
 
     console.print(f"\n[green][OK] Reports exported to:[/green] [dim]{report_directory}[/dim]")
 
+    # 5. Check fail-on threshold if specified
+    if fail_on and fail_on.upper() != "NONE":
+        threshold = fail_on.upper().strip()
+        sev_rank = {
+            "CRITICAL": 5,
+            "HIGH": 4,
+            "MEDIUM": 3,
+            "LOW": 2,
+            "INFO": 1,
+        }
+        target_rank = sev_rank.get(threshold)
+        if target_rank is None:
+            err_console.print(
+                f"[bold red]Invalid --fail-on severity:[/bold red] '{fail_on}'. "
+                "Allowed values: CRITICAL, HIGH, MEDIUM, LOW, INFO, NONE."
+            )
+            raise typer.Exit(code=1)
+
+        violating = [
+            f for f in session.findings if sev_rank.get(f.severity.value, 0) >= target_rank
+        ]
+        if violating:
+            err_console.print(
+                f"\n[bold red][FAIL] Review failed:[/bold red] {len(violating)} finding(s) "
+                f"meet or exceed severity threshold '{threshold}'."
+            )
+            raise typer.Exit(code=1)
+
 
 @app.command()
 def report(
@@ -459,7 +506,7 @@ def report(
         "markdown",
         "--format",
         "-f",
-        help="Report format: 'markdown' or 'json'.",
+        help="Report format: 'markdown', 'json', or 'sarif'.",
     ),
     output: Optional[Path] = typer.Option(
         None,
@@ -501,7 +548,9 @@ def report(
         raise typer.Exit(code=1)
 
     fmt = format_type.lower().strip()
-    if fmt in {"json", "js"}:
+    if fmt == "sarif":
+        content = generate_sarif_report(session)
+    elif fmt in {"json", "js"}:
         content = generate_json_report(session)
     else:
         content = generate_markdown_report(session)

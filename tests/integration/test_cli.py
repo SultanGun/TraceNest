@@ -90,6 +90,21 @@ def test_cli_review_and_report_lifecycle(temp_git_repo: Path):
     assert res_report.exit_code == 0
     assert '"$schema_version": "tracenest-report-v1"' in res_report.stdout
 
+    # Export SARIF report
+    res_sarif = runner.invoke(app, ["report", "--path", str(temp_git_repo), "--format", "sarif"])
+    assert res_sarif.exit_code == 0
+    assert '"version": "2.1.0"' in res_sarif.stdout
+    assert "https://json.schemastore.org/sarif-2.1.0.json" in res_sarif.stdout
+
+    # Export SARIF to file
+    sarif_file = temp_git_repo / "audit.sarif"
+    res_sarif_file = runner.invoke(
+        app,
+        ["report", "--path", str(temp_git_repo), "--format", "sarif", "--output", str(sarif_file)],
+    )
+    assert res_sarif_file.exit_code == 0
+    assert sarif_file.is_file()
+
 
 def test_cli_compare(temp_git_repo: Path):
     runner.invoke(app, ["init", "--path", str(temp_git_repo)])
@@ -114,3 +129,68 @@ def test_cli_compare(temp_git_repo: Path):
     res_comp = runner.invoke(app, ["compare", sess_a, sess_b, "--path", str(temp_git_repo)])
     assert res_comp.exit_code == 0
     assert "Session Comparison" in res_comp.stdout
+
+
+def test_cli_review_with_baseline_committed_diff(temp_git_repo: Path):
+    import subprocess
+
+    runner.invoke(app, ["init", "--path", str(temp_git_repo)])
+
+    init_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=str(temp_git_repo), text=True
+    ).strip()
+
+    # Commit a change to Git
+    (temp_git_repo / "pr_change.py").write_text("x = 100\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(temp_git_repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "feature on branch"],
+        cwd=str(temp_git_repo),
+        check=True,
+        capture_output=True,
+    )
+
+    # Working tree is clean: review with baseline detects committed changes
+    res = runner.invoke(
+        app,
+        ["review", "--path", str(temp_git_repo), "--baseline", init_sha],
+    )
+    assert res.exit_code == 0
+    assert "pr_change.py" in res.stdout
+
+
+def test_cli_review_with_invalid_baseline_fails_explicitly(temp_git_repo: Path):
+    runner.invoke(app, ["init", "--path", str(temp_git_repo)])
+
+    res = runner.invoke(
+        app,
+        ["review", "--path", str(temp_git_repo), "--baseline", "nonexistent_ref_999"],
+    )
+    assert res.exit_code == 1
+    output = (res.stdout or "") + (res.stderr or "")
+    assert "Baseline Error" in output or "could not be resolved" in output
+
+
+def test_cli_review_fail_on_severity_threshold(temp_git_repo: Path):
+    runner.invoke(app, ["init", "--path", str(temp_git_repo)])
+
+    # Introduce synthetic AWS key assembled at runtime so static self-audit
+    # does not flag this test file while still enforcing runtime detection.
+    synthetic_aws_key = "AKIA" + "1234567890ABCDEF"
+    (temp_git_repo / "auth.py").write_text(f'AWS_KEY = "{synthetic_aws_key}"\n', encoding="utf-8")
+
+    # With --fail-on CRITICAL, command should exit 1
+    res_fail = runner.invoke(
+        app,
+        ["review", "--path", str(temp_git_repo), "--fail-on", "CRITICAL"],
+    )
+    assert res_fail.exit_code == 1
+    output_fail = (res_fail.stdout or "") + (res_fail.stderr or "")
+    assert "Review failed" in output_fail
+
+    # With --fail-on NONE, command exits 0 despite critical findings
+    res_pass = runner.invoke(
+        app,
+        ["review", "--path", str(temp_git_repo), "--fail-on", "NONE"],
+    )
+    assert res_pass.exit_code == 0

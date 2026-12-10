@@ -71,6 +71,28 @@ def get_git_branch(repo_root: Path) -> Optional[str]:
     return None
 
 
+def resolve_git_ref(ref: str, repo_root: Path) -> Optional[str]:
+    """Resolve a Git reference, branch, tag, or commit SHA to a full commit hash.
+
+    Returns None if the reference cannot be resolved in local Git history.
+    """
+    clean_ref = ref.strip()
+    if not clean_ref or clean_ref.startswith("-"):
+        return None
+    code, stdout, _ = run_git_command(
+        ["rev-parse", "--verify", f"{clean_ref}^{{commit}}"], cwd=repo_root
+    )
+    if code == 0 and stdout.strip():
+        return stdout.strip()
+    return None
+
+
+def is_git_shallow(repo_root: Path) -> bool:
+    """Check if the repository is a shallow clone."""
+    code, stdout, _ = run_git_command(["rev-parse", "--is-shallow-repository"], cwd=repo_root)
+    return code == 0 and stdout.strip().lower() == "true"
+
+
 def get_repo_identifier(repo_root: Path) -> str:
     """Generate a stable, anonymous repository identifier based on the root path."""
     resolved = str(repo_root.resolve()).encode("utf-8")

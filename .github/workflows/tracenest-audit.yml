@@ -1,0 +1,44 @@
+name: "TraceNest PR Audit"
+
+on:
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  audit:
+    name: "Audit AI Code Changes"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          # fetch-depth: 0 ensures full Git history is available for baseline comparison
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run TraceNest Action
+        id: tracenest
+        uses: ./
+        with:
+          fail-on-severity: "CRITICAL"
+          sarif-file: "tracenest-report.sarif"
+          comment-summary: "true"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@v3
+        # In public repos, skip SARIF upload on fork PRs where GITHUB_TOKEN is read-only (lacks security-events: write)
+        if: always() && steps.tracenest.outputs.sarif-file != '' && (github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request')
+        with:
+          sarif_file: ${{ steps.tracenest.outputs.sarif-file }}
+          category: tracenest
